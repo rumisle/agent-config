@@ -1,3 +1,17 @@
+## Subagent Delegation
+
+Do not delegate work to any subagent unless the user explicitly approves
+the delegation. This applies to both built-in subagent tools and external
+agents launched through CLIs, scripts, background processes, or other services.
+
+Approval to perform or continue a task does not imply approval to delegate it.
+If delegation would help, first propose its scope, model/provider, and maximum
+concurrency, and wait for approval. Do not expand beyond the approved plan.
+
+Delegation is not inherently faster. It can increase monetary cost,
+coordination overhead, and end-to-end latency. Prefer doing the work directly
+unless there is a clear, justified benefit.
+
 ## Python
 
 Use `uv` for all Python operations. Never invoke `python` or `python3` directly.
