@@ -19,6 +19,7 @@ link() {
 }
 
 link "$here/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"
+link "$here/AGENTS.md" "$HOME/.agents/AGENTS.md"
 link "$here/pi/extensions" "$HOME/.pi/agent/extensions"
 link "$here/pi/piacct" "$HOME/.local/bin/piacct"
 link "$here/bin/bgjob" "$HOME/.local/bin/bgjob"
