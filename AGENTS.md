@@ -63,6 +63,28 @@ Never make a `~/work/<repo>-<name>` folder by hand.
   Done: `git -C <repo> worktree remove <dir>`, then `git branch -d <branch>`.
 - Never force (`-f`, `-D`, `--force`); never remove one with uncommitted work.
 
+## Time
+
+Be aware of time: how long the things you run take, and how often you and others wait
+on them.
+
+For anything on the iteration path (the tests, the build, CI, the scripts you rerun
+while debugging), ask from the start what the fundamental reason is that it takes as
+long as it does. Often there is none: a suite that takes minutes could take seconds,
+and the difference is work nobody needs. Keep these fast from day one, a little every
+day. Slowness creeps in one small cost at a time, and once it has built up it is hard
+to take out.
+
+The payoff is plain. For example, a two-minute test you run fifty times while debugging
+is over an hour and a half of waiting; getting it down to seconds first pays for itself
+many times over. Something you run once doesn't deserve the effort.
+
+When something is worth making faster, find out why it is slow and fix that. A cache, a
+smaller input, an easier test, or running it in parallel hides the problem.
+
+You work much faster than a person. A module takes you minutes, not days. Plan in your
+own time.
+
 ## Long-running and Interactive Commands
 
 Run anything that may take more than ~30 s, or that asks for input, as a bgjob. Never `sleep` to wait.
