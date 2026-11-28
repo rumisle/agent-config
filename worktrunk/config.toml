@@ -1,0 +1,3 @@
+# worktrunk (wt) user config: every repo's worktrees in one hidden folder beside it,
+# <repo>/../.wt/<repo>/<branch> (a / in the branch becomes -). See AGENTS.md, Worktrees.
+worktree-path = "{{ repo_path }}/../.wt/{{ repo }}/{{ branch | sanitize }}"

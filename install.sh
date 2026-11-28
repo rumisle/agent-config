@@ -24,6 +24,7 @@ link "$here/pi/extensions" "$HOME/.pi/agent/extensions"
 link "$here/pi/piacct" "$HOME/.local/bin/piacct"
 link "$here/bin/bgjob" "$HOME/.local/bin/bgjob"
 link "$here/opencode" "$config/opencode"
+link "$here/worktrunk/config.toml" "$config/worktrunk/config.toml"
 
 [ -L "$HOME/.pi/agent/skills" ] && rm "$HOME/.pi/agent/skills" && echo "removed ~/.pi/agent/skills (pi reads ~/.agents/skills)"
 

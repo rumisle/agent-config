@@ -49,6 +49,20 @@ Never run commands that block waiting for user input, except as a bgjob (see bel
 - Use write for new files or near-complete rewrites; prefer edit for partial changes to existing files
 - Prefer `fd` and `rg` over `find` and `grep`
 
+## Worktrees
+
+For work that should not happen in a repo's main checkout, use a worktree.
+Never make a `~/work/<repo>-<name>` folder by hand.
+
+- With worktrunk (`command -v wt`): `wt -C <repo> switch -c <branch> --no-cd`
+  (`-b <base>`; default main). Don't pass a path: wt picks it and prints it;
+  work there by absolute path. If it asks to approve hooks, stop and ask the
+  user; never `--yes`. Done: `wt -C <repo> remove <branch>`.
+- Without it: `git -C <repo> worktree add <dir> -b <branch>`, where `<dir>` is
+  `<repo>/../.wt/<repo's folder name>/<branch, / replaced by ->`.
+  Done: `git -C <repo> worktree remove <dir>`, then `git branch -d <branch>`.
+- Never force (`-f`, `-D`, `--force`); never remove one with uncommitted work.
+
 ## Long-running and Interactive Commands
 
 Run anything that may take more than ~30 s, or that asks for input, as a bgjob. Never `sleep` to wait.
