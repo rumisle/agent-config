@@ -101,7 +101,7 @@ def extract_stats(block):
 def extract_attachments(block, base: str, *, tweet_id: str | None = None, video_url_hint: str | None = None):
     # Images
     imgs = []
-    for a in block.select(".attachments .attachment.image a.still-image"):
+    for a in block.select(".attachments .attachment a.still-image"):
         href = a.get("href")
         img = a.select_one("img")
         imgs.append({
@@ -119,7 +119,7 @@ def extract_attachments(block, base: str, *, tweet_id: str | None = None, video_
             "poster_url": None,
         })
     # 2) inline video container with overlay (common)
-    for vc in block.select('.attachments .gallery-video .video-container, .attachments .gallery-video [class*="video-container"]'):
+    for vc in block.select('.attachments .gallery-video .attachment'):
         poster_img = vc.select_one('img')
         poster_url = abs_url(base, poster_img.get("src")) if poster_img else None
         # Prefer page-provided video URL hint (from og:video:url)
@@ -131,6 +131,14 @@ def extract_attachments(block, base: str, *, tweet_id: str | None = None, video_
             "type": "video",
             "embed_url": abs_url(base, embed_url) if embed_url else None,
             "poster_url": poster_url,
+        })
+    # 3) GIFs: an inline <video class="gif"> with a direct mp4 source
+    for v in block.select('.attachments video.gif'):
+        src = v.select_one('source')
+        vids.append({
+            "type": "gif",
+            "video_url": abs_url(base, src.get("src")) if src else None,
+            "poster_url": abs_url(base, v.get("poster")),
         })
     return imgs + vids
 
