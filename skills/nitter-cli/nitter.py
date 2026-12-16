@@ -80,7 +80,7 @@ def extract_user(block, base: str):
 
 
 def extract_stats(block):
-    stats = {"comments": 0, "reposts": 0, "quotes": 0, "likes": 0}
+    stats = {"comments": 0, "reposts": 0, "quotes": 0, "likes": 0, "views": 0}
     for st in block.select(".tweet-stats .tweet-stat"):
         ico = st.select_one(".icon-container span")
         val = parse_int(st.get_text(" "))
@@ -95,13 +95,18 @@ def extract_stats(block):
             stats["quotes"] = val
         elif "icon-heart" in classes:
             stats["likes"] = val
+        elif "icon-views" in classes:
+            stats["views"] = val
     return stats
 
 
-def extract_attachments(block, base: str, *, tweet_id: str | None = None, video_url_hint: str | None = None):
+def extract_attachments(block, base: str, *, in_quote: bool = False):
+    def own(el):
+        # The outer tweet's selectors also reach into its quoted tweet; leave those to extract_quote
+        return in_quote or el.find_parent(class_="quote") is None
     # Images
     imgs = []
-    for a in block.select(".attachments .attachment a.still-image"):
+    for a in filter(own, block.select(".attachments .attachment a.still-image")):
         href = a.get("href")
         img = a.select_one("img")
         imgs.append({
@@ -109,31 +114,18 @@ def extract_attachments(block, base: str, *, tweet_id: str | None = None, video_
             "original_url": abs_url(base, href),
             "preview_url": abs_url(base, img.get("src")) if img else None,
         })
-    # Videos
+    # Videos: Nitter links a direct mp4 download; the poster is the first <img>
     vids = []
-    # 1) explicit links (rare in this instance)
-    for a in block.select('a[href^="/i/videos/tweet/"]'):
-        vids.append({
-            "type": "video",
-            "embed_url": abs_url(base, a.get("href")),
-            "poster_url": None,
-        })
-    # 2) inline video container with overlay (common)
-    for vc in block.select('.attachments .gallery-video .attachment'):
+    for vc in filter(own, block.select('.attachments .gallery-video .attachment')):
         poster_img = vc.select_one('img')
-        poster_url = abs_url(base, poster_img.get("src")) if poster_img else None
-        # Prefer page-provided video URL hint (from og:video:url)
-        embed_url = video_url_hint
-        if not embed_url and tweet_id:
-            # Fallback to instance embed routes (prefer /i/videos/:id as seen in og:video:url)
-            embed_url = f"/i/videos/{tweet_id}"
+        dl = vc.select_one('a.video-download')
         vids.append({
             "type": "video",
-            "embed_url": abs_url(base, embed_url) if embed_url else None,
-            "poster_url": poster_url,
+            "video_url": abs_url(base, dl.get("href")) if dl else None,
+            "poster_url": abs_url(base, poster_img.get("src")) if poster_img else None,
         })
     # 3) GIFs: an inline <video class="gif"> with a direct mp4 source
-    for v in block.select('.attachments video.gif'):
+    for v in filter(own, block.select('.attachments video.gif')):
         src = v.select_one('source')
         vids.append({
             "type": "gif",
@@ -160,7 +152,7 @@ def extract_quote(block, base: str):
         if m:
             q_id = m.group(1)
     # Now that we know the quoted id, extract media with a proper fallback
-    q_attachments = extract_attachments(q_media_container, base, tweet_id=q_id, video_url_hint=None)
+    q_attachments = extract_attachments(q_media_container, base, in_quote=True)
 
     return {
         "id": q_id,
@@ -169,6 +161,48 @@ def extract_quote(block, base: str):
         "text": extract_text_with_newlines(q_text_el) if q_text_el else None,
         "attachments": q_attachments,
     }
+
+
+def extract_card(block, base: str):
+    card = next((c for c in block.select(".card") if not c.find_parent(class_="quote")), None)
+    if not card:
+        return None
+    link = card.select_one("a.card-container")
+    img = card.select_one(".card-image img")
+    def txt(sel):
+        el = card.select_one(sel)
+        return norm_text(el.get_text(" ")) if el else None
+    return {
+        "url": link.get("href") if link else None,
+        "title": txt(".card-title"),
+        "description": txt(".card-description"),
+        "destination": txt(".card-destination"),
+        "image_url": abs_url(base, img.get("src")) if img else None,
+    }
+
+
+def extract_links(content_el):
+    # Full URLs behind the shortened link text in the tweet body
+    if content_el is None:
+        return []
+    return [a["href"] for a in content_el.select("a[href]") if a["href"].startswith(("http://", "https://"))]
+
+
+def extract_poll(block):
+    poll = block.select_one(".poll")
+    if not poll or poll.find_parent(class_="quote"):
+        return None
+    choices = []
+    for m in poll.select(".poll-meter"):
+        opt = m.select_one(".poll-choice-option")
+        val = m.select_one(".poll-choice-value")
+        choices.append({
+            "option": norm_text(opt.get_text()) if opt else None,
+            "percent": norm_text(val.get_text()) if val else None,
+            "leader": "leader" in (m.get("class") or []),
+        })
+    info = poll.select_one(".poll-info")
+    return {"choices": choices, "info": norm_text(info.get_text(" ")) if info else None}
 
 
 def extract_replying_to(block):
@@ -197,7 +231,7 @@ def extract_tweet_id(block):
     return None
 
 
-def parse_tweet_block(block, base: str, *, video_url_hint: str | None = None):
+def parse_tweet_block(block, base: str):
     tweet_id = extract_tweet_id(block)
     user = extract_user(block, base)
     content_el = block.select_one(".tweet-content")
@@ -211,9 +245,11 @@ def parse_tweet_block(block, base: str, *, video_url_hint: str | None = None):
             published = norm_text(date_a["title"]) or None
 
     stats = extract_stats(block)
-    attachments = extract_attachments(block, base, tweet_id=tweet_id, video_url_hint=video_url_hint)
+    attachments = extract_attachments(block, base)
     quote = extract_quote(block, base)
     replying_to = extract_replying_to(block)
+    rt = block.select_one(".retweet-header")
+    retweeted_by = re.sub(r"\s+retweeted$", "", norm_text(rt.get_text(" "))) if rt else None
 
     # Build URL
     url = None
@@ -232,6 +268,11 @@ def parse_tweet_block(block, base: str, *, video_url_hint: str | None = None):
         "stats": stats,
         "attachments": attachments,
         "quoted_status": quote,
+        "links": extract_links(content_el),
+        "card": extract_card(block, base),
+        "poll": extract_poll(block),
+        "pinned": block.select_one(".pinned") is not None,
+        "retweeted_by": retweeted_by,
     }
 
 
@@ -241,28 +282,15 @@ def parse_status_html(html: str, base: str):
     if not conv:
         raise RuntimeError("Could not find conversation container")
 
-    # Possible page-level video hint for the main tweet
-    video_url_hint = None
-    meta_video = (
-        soup.select_one('head meta[property="og:video:url"]')
-        or soup.select_one('head meta[property="og:video:secure_url"]')
-    )
-    if meta_video and meta_video.has_attr('content'):
-        video_url_hint = meta_video['content']
-        # rewrite localhost to base if necessary
-        if video_url_hint.startswith('http://localhost') or video_url_hint.startswith('https://localhost'):
-            # strip scheme+host and rebase
-            video_url_hint = "/" + video_url_hint.split("/", 3)[-1]
-
     # Parents (previous tweets in thread)
     parents = []
     for item in soup.select(".main-thread .before-tweet .timeline-item"):
-        parents.append(parse_tweet_block(item, base, video_url_hint=video_url_hint))
+        parents.append(parse_tweet_block(item, base))
 
     # Children (subsequent tweets in thread)
     children = []
     for item in soup.select(".main-thread .after-tweet .timeline-item"):
-        children.append(parse_tweet_block(item, base, video_url_hint=video_url_hint))
+        children.append(parse_tweet_block(item, base))
 
     # Main tweet
     main_block = soup.select_one(".main-thread #m .timeline-item")
@@ -271,16 +299,16 @@ def parse_status_html(html: str, base: str):
         main_block = soup.select_one(".main-thread .timeline-item")
     if not main_block:
         raise RuntimeError("Could not find main tweet block")
-    main_tweet = parse_tweet_block(main_block, base, video_url_hint=video_url_hint)
+    main_tweet = parse_tweet_block(main_block, base)
 
     # Replies: threads under #r .reply.thread
     replies_section = soup.select_one("#r.replies")
     reply_threads = []
     if replies_section:
         for thread in replies_section.select(".reply.thread"):
-            items = thread.select(".timeline-item")
+            items = thread.select(".timeline-item:not(.more-replies):not(.more-replies-thread)")
             # Build a simple chain: first is the root reply, then successive children
-            chain_nodes = [parse_tweet_block(it, base, video_url_hint=video_url_hint) for it in items]
+            chain_nodes = [parse_tweet_block(it, base) for it in items]
             # Convert chain_nodes into nested replies
             def chain_to_tree(nodes):
                 if not nodes:
@@ -297,7 +325,16 @@ def parse_status_html(html: str, base: str):
             if thread_tree:
                 reply_threads.append(thread_tree)
 
+    # Next page of replies
+    next_cursor = None
+    more = soup.select_one('#r .show-more a[href*="cursor="]') or soup.select_one('.show-more a[href*="cursor="]')
+    if more and more.has_attr('href'):
+        m = re.search(r'[?&]cursor=([^&#]+)', more['href'])
+        if m:
+            next_cursor = m.group(1)
+
     return {
+        "cursor": next_cursor,
         "status": main_tweet,
         "parents": parents,
         "children": children,
@@ -313,7 +350,7 @@ def cmd_status(args):
     user = args.username
     tid = args.tweet_id
     url = f"{base}/{user}/status/{tid}"
-    resp = requests.get(url, headers={"User-Agent": "nitter-cli/0.1"}, timeout=30)
+    resp = requests.get(url, params={"cursor": args.cursor} if args.cursor else None, headers={"User-Agent": "nitter-cli/0.1"}, timeout=30)
     resp.raise_for_status()
     data = parse_status_html(resp.text, base)
     print(json.dumps(data, ensure_ascii=False, indent=2 if args.pretty else None))
@@ -329,7 +366,7 @@ def parse_profile(soup: BeautifulSoup, base: str):
     avatar_img = card.select_one('.profile-card-avatar img')
     banner_img = soup.select_one('.profile-banner img')
 
-    joined_el = card.select_one('.profile-joindate span')
+    joined_el = card.select_one('.profile-joindate a[title], .profile-joindate span[title]')
     joined = joined_el.get('title') if joined_el and joined_el.has_attr('title') else None
 
     def stat_num(selector):
@@ -360,7 +397,7 @@ def parse_user_html(html: str, base: str):
     soup = BeautifulSoup(html, "html.parser")
     # Collect tweets under main timeline
     tweets = []
-    for item in soup.select('.timeline .timeline-item'):
+    for item in soup.select('.timeline .timeline-item:not(.show-more):not(.more-replies-thread)'):
         tweets.append(parse_tweet_block(item, base))
 
     # Next cursor for pagination
@@ -386,7 +423,7 @@ def parse_search_html(html: str, base: str, kind: str):
 
     if kind == 'users':
         results = []
-        for it in soup.select('.timeline .timeline-item'):
+        for it in soup.select('.timeline .timeline-item:not(.show-more):not(.more-replies-thread)'):
             body = it.select_one('.profile-result')
             if not body:
                 continue
@@ -407,7 +444,7 @@ def parse_search_html(html: str, base: str, kind: str):
         return {'cursor': next_cursor, 'users': results}
     else:
         tweets = []
-        for it in soup.select('.timeline .timeline-item'):
+        for it in soup.select('.timeline .timeline-item:not(.show-more):not(.more-replies-thread)'):
             tweets.append(parse_tweet_block(it, base))
         return {'cursor': next_cursor, 'tweets': tweets}
 
@@ -483,6 +520,7 @@ def main():
     ps = sub.add_parser("status", help="Fetch a single status and conversation")
     ps.add_argument("username", help="Username (without @)")
     ps.add_argument("tweet_id", help="Tweet ID")
+    ps.add_argument("--cursor", help="Cursor for the next page of replies", default=None)
     ps.add_argument("--base", help="Base Nitter URL (default: env NITTER_BASE)")
     ps.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
 
