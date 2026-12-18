@@ -16,6 +16,7 @@ git clone https://github.com/rumisle/agent-config ~/work/agent-config
 | `pi/extensions` | `~/.pi/agent/extensions` |
 | `pi/piacct` | `~/.local/bin/piacct` |
 | `bin/bgjob` | `~/.local/bin/bgjob`: background and interactive commands for agents (needs tmux; see AGENTS.md) |
+| `bin/zl` | `~/.local/bin/zl`: Zulip from the shell (needs uv, `$ZULIP_SITE` and a `~/.zuliprc` with the account's email and key; `zl --help`) |
 | `opencode/` | `~/.config/opencode` |
 | `worktrunk/config.toml` | `~/.config/worktrunk/config.toml`: where worktrees go (install with `uv tool install worktrunk`; see AGENTS.md) |
 

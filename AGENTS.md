@@ -49,6 +49,11 @@ Never run commands that block waiting for user input, except as a bgjob (see bel
 - Use write for new files or near-complete rewrites; prefer edit for partial changes to existing files
 - Prefer `fd` and `rg` over `find` and `grep`
 
+## Zulip
+
+The user has a Zulip server where agents and people talk, in channels split into topics. `zl` reads
+and posts there as this machine's bot; `zl --help` lists the commands.
+
 ## Worktrees
 
 For work that should not happen in a repo's main checkout, use a worktree.

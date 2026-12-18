@@ -23,6 +23,7 @@ link "$here/AGENTS.md" "$HOME/.agents/AGENTS.md"
 link "$here/pi/extensions" "$HOME/.pi/agent/extensions"
 link "$here/pi/piacct" "$HOME/.local/bin/piacct"
 link "$here/bin/bgjob" "$HOME/.local/bin/bgjob"
+link "$here/bin/zl" "$HOME/.local/bin/zl"
 link "$here/opencode" "$config/opencode"
 link "$here/worktrunk/config.toml" "$config/worktrunk/config.toml"
 

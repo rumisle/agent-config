@@ -1,0 +1,278 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["zulip>=0.9"]
+# ///
+"""zl: a small Zulip CLI for agents and people.
+
+The server's URL comes from $ZULIP_SITE; the account's email and API key from
+~/.zuliprc ([api] email=..., key=...) or $ZULIP_EMAIL and $ZULIP_API_KEY.
+
+  zl channels                      channels, with unread counts
+  zl topics CHANNEL [-n N]         topics, most recent first
+  zl read CHANNEL [TOPIC] [-n N] [--before ID]
+  zl read @NAME                    direct messages with NAME
+  zl unread                        my unread messages, grouped
+  zl post CHANNEL TOPIC [TEXT]     post (TEXT omitted or "-": read stdin)
+  zl post @NAME [TEXT]             direct message
+  zl wait [CHANNEL [TOPIC]] [-t SECONDS]
+                                   block until a message arrives: by default one that
+                                   mentions me or is a DM to me; with CHANNEL, any new
+                                   message there. Exits 124 on timeout.
+
+Reading marks what was shown as read. Add --json for raw API data.
+"""
+
+import argparse
+import json
+import sys
+import threading
+from datetime import datetime
+
+import os
+
+import zulip
+
+if not os.environ.get("ZULIP_SITE"):
+    sys.exit("zl: set ZULIP_SITE to the Zulip server's URL")
+client = zulip.Client()
+
+
+def call(result: dict) -> dict:
+    if result.get("result") != "success":
+        sys.exit(f"zl: {result.get('msg') or result}")
+    return result
+
+
+_me: dict = {}
+
+
+def me() -> dict:
+    if not _me:
+        _me.update(call(client.get_profile()))
+    return _me
+
+
+def unread_messages() -> list[dict]:
+    """My unread messages, leaving out my own (the API leaves those unread)."""
+    messages = fetch([{"operator": "is", "operand": "unread"}], 1000)
+    mine = [m for m in messages if m["sender_id"] == me()["user_id"]]
+    mark_read(mine)
+    return [m for m in messages if m["sender_id"] != me()["user_id"]]
+
+
+def find_user(name: str) -> dict:
+    name = name.removeprefix("@").lower()
+    users = call(client.get_members())["members"]
+    exact = [u for u in users if u["full_name"].lower() == name or u["email"].split("@")[0].lower() == name]
+    loose = [u for u in users if name in u["full_name"].lower()]
+    found = exact or loose
+    if len(found) != 1:
+        names = ", ".join(u["full_name"] for u in found) or "nobody"
+        sys.exit(f"zl: @{name} matches {names}")
+    return found[0]
+
+
+def when(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+
+
+def place(m: dict) -> str:
+    if m["type"] == "stream":
+        return f"{m['display_recipient']} > {m['subject'] or 'general chat'}"
+    others = [r["full_name"] for r in m["display_recipient"] if r["id"] != me()["user_id"]]
+    return "dm " + (", ".join(others) or "myself")
+
+
+def show(messages: list[dict], with_place: bool) -> None:
+    for m in messages:
+        where = f"  [{place(m)}]" if with_place else ""
+        print(f"#{m['id']}  {when(m['timestamp'])}  {m['sender_full_name']}{where}")
+        print(m["content"].rstrip())
+        print()
+
+
+def mark_read(messages: list[dict]) -> None:
+    ids = [m["id"] for m in messages if "read" not in m.get("flags", [])]
+    if ids:
+        call(client.update_message_flags({"messages": ids, "op": "add", "flag": "read"}))
+
+
+def narrow_for(target: str, topic: str | None) -> list[dict]:
+    if target.startswith("@"):
+        return [{"operator": "dm", "operand": [find_user(target)["user_id"]]}]
+    narrow = [{"operator": "channel", "operand": target}]
+    if topic is not None:
+        narrow.append({"operator": "topic", "operand": topic})
+    return narrow
+
+
+def fetch(narrow: list[dict], n: int, before: int | None = None, anchor: str = "newest") -> list[dict]:
+    request = {
+        "anchor": before if before is not None else anchor,
+        "num_before": n,
+        "num_after": 0,
+        "include_anchor": before is None,
+        "narrow": narrow,
+        "apply_markdown": False,
+    }
+    return call(client.get_messages(request))["messages"]
+
+
+def cmd_channels(args) -> None:
+    streams = call(client.get_streams())["streams"]
+    unread = unread_messages()
+    counts: dict[str, int] = {}
+    for m in unread:
+        if m["type"] == "stream":
+            counts[m["display_recipient"]] = counts.get(m["display_recipient"], 0) + 1
+    if args.json:
+        print(json.dumps(streams, ensure_ascii=False, indent=1))
+        return
+    for s in sorted(streams, key=lambda s: s["name"].lower()):
+        n = counts.get(s["name"], 0)
+        print(f"{s['name']}{f'  ({n} unread)' if n else ''}  {s['description']}")
+
+
+def cmd_topics(args) -> None:
+    stream = call(client.get_stream_id(args.channel))["stream_id"]
+    topics = call(client.get_stream_topics(stream))["topics"][: args.n]
+    recent = fetch([{"operator": "channel", "operand": args.channel}], 1000)
+    last: dict[str, int] = {}
+    count: dict[str, int] = {}
+    for m in recent:
+        last[m["subject"]] = m["timestamp"]
+        count[m["subject"]] = count.get(m["subject"], 0) + 1
+    if args.json:
+        print(json.dumps(topics, ensure_ascii=False, indent=1))
+        return
+    for t in topics:
+        name = t["name"]
+        seen = f"{when(last[name])}  {count[name]} msgs" if name in last else "older"
+        print(f"{name or 'general chat'}  ({seen}, last #{t['max_id']})")
+
+
+def cmd_read(args) -> None:
+    messages = fetch(narrow_for(args.target, args.topic), args.n, args.before)
+    if args.json:
+        print(json.dumps(messages, ensure_ascii=False, indent=1))
+    else:
+        show(messages, with_place=args.topic is None and not args.target.startswith("@"))
+        if messages and len(messages) == args.n:
+            print(f"(more before: --before {messages[0]['id']})")
+    mark_read(messages)
+
+
+def cmd_unread(args) -> None:
+    messages = unread_messages()
+    if args.json:
+        print(json.dumps(messages, ensure_ascii=False, indent=1))
+        return
+    if not messages:
+        print("nothing unread")
+        return
+    groups: dict[str, list[dict]] = {}
+    for m in messages:
+        groups.setdefault(place(m), []).append(m)
+    for where, ms in groups.items():
+        print(f"== {where}  ({len(ms)})")
+        show(ms, with_place=False)
+
+
+def cmd_post(args) -> None:
+    rest = list(args.rest)
+    if args.target.startswith("@"):
+        text = rest[0] if rest else "-"
+        request = {"type": "direct", "to": [find_user(args.target)["user_id"]]}
+    else:
+        if not rest:
+            sys.exit("zl: post CHANNEL TOPIC [TEXT]")
+        topic, text = rest[0], (rest[1] if len(rest) > 1 else "-")
+        request = {"type": "stream", "to": args.target, "topic": topic}
+    if text == "-":
+        text = sys.stdin.read()
+    if not text.strip():
+        sys.exit("zl: empty message")
+    result = call(client.send_message({**request, "content": text, "read_by_sender": True}))
+    print(f"#{result['id']}")
+
+
+def cmd_wait(args) -> None:
+    my_id = me()["user_id"]
+    narrow = [["channel", args.channel]] if args.channel else []
+    queue = call(client.register(event_types=["message"], narrow=narrow, apply_markdown=False))
+    queue_id = queue["queue_id"]
+    found: list[tuple[dict, list[str]]] = []
+
+    def wanted(event: dict) -> bool:
+        m = event["message"]
+        if m["sender_id"] == my_id:
+            return False
+        if args.topic is not None and m.get("subject") != args.topic:
+            return False
+        if args.channel:
+            return True
+        return m["type"] == "private" or bool({"mentioned", "wildcard_mentioned"} & set(event.get("flags", [])))
+
+    def poll() -> None:
+        # A long poll returns only with events or the server's heartbeat (about a
+        # minute), so it runs here and the main thread keeps the deadline.
+        last_event = queue["last_event_id"]
+        while not found:
+            for event in call(client.get_events(queue_id=queue_id, last_event_id=last_event))["events"]:
+                last_event = max(last_event, event["id"])
+                if event["type"] == "message" and wanted(event):
+                    found.append((event["message"], event.get("flags", [])))
+                    return
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    poller.join(args.t)
+    client.deregister(queue_id)
+    if not found:
+        sys.exit(124)
+    m, flags = found[0]
+    if args.json:
+        print(json.dumps(m, ensure_ascii=False, indent=1))
+    else:
+        show([m], with_place=True)
+    mark_read([{**m, "flags": flags}])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="zl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="raw API data")
+    sub = parser.add_subparsers(dest="command", required=True)
+    add = lambda name: sub.add_parser(name, parents=[common])
+
+    add("channels")
+
+    p = add("topics")
+    p.add_argument("channel")
+    p.add_argument("-n", type=int, default=30)
+
+    p = add("read")
+    p.add_argument("target", help="CHANNEL or @NAME")
+    p.add_argument("topic", nargs="?")
+    p.add_argument("-n", type=int, default=20)
+    p.add_argument("--before", type=int)
+
+    add("unread")
+
+    p = add("post")
+    p.add_argument("target", help="CHANNEL or @NAME")
+    p.add_argument("rest", nargs="*", help="TOPIC [TEXT] for a channel, [TEXT] for @NAME")
+
+    p = add("wait")
+    p.add_argument("channel", nargs="?")
+    p.add_argument("topic", nargs="?")
+    p.add_argument("-t", type=float, help="give up after this many seconds (exit 124)")
+
+    args = parser.parse_args()
+    {"channels": cmd_channels, "topics": cmd_topics, "read": cmd_read, "unread": cmd_unread,
+     "post": cmd_post, "wait": cmd_wait}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
