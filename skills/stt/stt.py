@@ -29,14 +29,16 @@
 # ///
 """Speech to text, local GPU. Stateless: models live in the Hugging Face cache.
 
-  stt.py INPUT [-m firered|cohere] [--lang CODE] [--verbatim] [-o PREFIX]
+  stt.py INPUT [-m qwen|cohere|firered] [--lang CODE] [--context TEXT] [--verbatim] [-o PREFIX]
 
 INPUT       audio/video file, or any URL yt-dlp understands (podcast page,
             direct mp3, YouTube, Bilibili...).
--m          firered (default) Chinese/Chinese-English, FireRedASR2-AED + punc
-            cohere   Cohere Transcribe 2 (2B): English and 13 more languages,
-                     Chinese too. Detects the language unless --lang is given
---lang      cohere only: ar de el en es fr it ja ko nl pl pt vi zh
+-m          qwen    (default) Qwen3-ASR 1.7B + Qwen3-ForcedAligner: Chinese,
+                    Chinese-English, dialects, 30 languages
+            cohere  Cohere Transcribe 2 (2B): best for English, 13 more languages
+            firered FireRedASR2-AED + punc: the previous Chinese default
+--lang      qwen or cohere: a language code (zh, en, yue, ja...). Detected by default
+--context   qwen only: names and terms to expect, as free text
 --verbatim  cohere only: keep fillers and repetitions (default: clean)
 -o          output prefix (default: input name in cwd)
 
@@ -71,6 +73,8 @@ MODELS = {
     "punc": ("FireRedTeam/FireRedPunc", "e448fd967f44182a1c323cc30f5d89f2400c28da",
              ["*.txt", "*.yaml", "*.tar", "out_dict", "chinese-lert-base/*.json",
               "chinese-lert-base/*.txt", "chinese-lert-base/*.bin"]),
+    "qwen": ("Qwen/Qwen3-ASR-1.7B-hf", "bcd2b5b7f32b480ab5790554cfa8347f246a14f3", None),
+    "aligner": ("Qwen/Qwen3-ForcedAligner-0.6B-hf", "c07281df297b9905d24a508279258cccf987a064", None),
     "cohere": ("CohereLabs/cohere-transcribe-2.0", "e7a14c47621a0b2f905fe22e42f601ac0e218201",
                ["config.json", "generation_config.json", "processor_config.json",
                 "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json",
@@ -103,7 +107,7 @@ def to_wav(path, tmp):
     return wav
 
 
-def firered(wav, lang=None, verbatim=False):
+def firered(wav, lang=None, verbatim=False, context=None):
     """-> [(start_s, end_s, text)]. bf16 ASR + length-bucketed batches (~100x RT)."""
     import logging
     logging.disable(logging.INFO)
@@ -138,7 +142,7 @@ def firered(wav, lang=None, verbatim=False):
     return [(x["start_ms"] / 1000, x["end_ms"] / 1000, x["text"]) for x in r["sentences"]]
 
 
-# --- Cohere Transcribe 2 -------------------------------------------------------
+# --- shared by Qwen and Cohere: punctuation, timing, cues ----------------------
 
 CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af"
 HAN = re.compile(f"[{CJK}]")
@@ -239,7 +243,103 @@ def cues(text, times, start, end):
     return out
 
 
-def cohere(wav, lang=None, verbatim=False, bs=16):
+# --- Qwen3-ASR ------------------------------------------------------------------
+
+def split_quiet(audio, sr=16000, max_s=30.0, search_s=5.0, win_s=0.1):
+    """Chunks of at most max_s seconds, each cut at the quietest 100 ms of its last
+    search_s seconds. -> [(start_sample, chunk)]"""
+    import numpy as np
+    n, size, look, win = len(audio), int(max_s * sr), int(search_s * sr), int(win_s * sr)
+    out, a = [], 0
+    while a < n:
+        if n - a <= size:
+            out.append((a, audio[a:]))
+            break
+        lo = a + size - look
+        seg = audio[lo:a + size] ** 2
+        energy = np.convolve(seg, np.ones(win), "valid")
+        cut = lo + int(energy.argmin()) + win // 2
+        out.append((a, audio[a:cut]))
+        a = cut
+    return out
+
+
+def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
+    """-> [(start_s, end_s, text)]. Qwen3-ASR 1.7B on <=30 s chunks cut at quiet
+    points, batched, then Qwen3-ForcedAligner for character/word times (~150x RT)."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    import soundfile as sf
+    import torch
+    import transformers
+    from transformers import AutoModelForMultimodalLM, AutoModelForTokenClassification, AutoProcessor
+    transformers.logging.set_verbosity_error()
+
+    proc = AutoProcessor.from_pretrained(model("qwen"))
+    asr = AutoModelForMultimodalLM.from_pretrained(model("qwen"), dtype=torch.bfloat16, device_map="cuda").eval()
+
+    audio, sr = sf.read(wav, dtype="float32")
+    chunks = split_quiet(audio, sr)
+
+    @torch.inference_mode()
+    def transcribe(batch, **gen):
+        inp = proc.apply_transcription_request(
+            batch, language=[lang] * len(batch) if lang else None,
+            prompt=[context] * len(batch) if context else None).to(asr.device, asr.dtype)
+        out = asr.generate(**inp, max_new_tokens=448, do_sample=False, **gen)
+        return proc.decode(out[:, inp["input_ids"].shape[1]:], return_format="parsed")
+
+    results = []
+    for i in range(0, len(chunks), bs):
+        results += transcribe([c for _, c in chunks[i:i + bs]])
+    for i, r in enumerate(results):          # rare decoding loops: retry once with a penalty
+        if LOOP.search(r["transcription"]):
+            retry = transcribe([chunks[i][1]], repetition_penalty=1.2)[0]
+            if not LOOP.search(retry["transcription"]):
+                results[i] = retry
+
+    del asr                                  # free it before the aligner loads: ~2 GB less at peak
+    torch.cuda.empty_cache()
+    aproc = AutoProcessor.from_pretrained(model("aligner"))
+    aligner = AutoModelForTokenClassification.from_pretrained(
+        model("aligner"), dtype=torch.bfloat16, device_map="cuda").eval()
+
+    # the aligner covers 11 languages, the others keep chunk-level times
+    ALIGNABLE = {"Chinese", "English", "Cantonese", "French", "German", "Italian", "Japanese",
+                 "Korean", "Portuguese", "Russian", "Spanish"}
+    todo = [i for i, r in enumerate(results) if r["transcription"].strip()
+            and (r["language"] or "Chinese").split(",")[0].strip() in ALIGNABLE]
+    words = {}
+    for k in range(0, len(todo), bs):
+        idx = todo[k:k + bs]
+        langs = [(results[i]["language"] or "Chinese").split(",")[0].strip() for i in idx]
+        with torch.inference_mode():
+            ainp, wl = aproc.prepare_forced_aligner_inputs(
+                audio=[chunks[i][1] for i in idx], transcript=[results[i]["transcription"] for i in idx],
+                language=langs)
+            ainp = ainp.to(aligner.device, aligner.dtype)
+            logits = aligner(**ainp).logits
+            timed = aproc.decode_forced_alignment(logits, ainp["input_ids"], wl,
+                                                  aligner.config.timestamp_token_id)
+        for i, t in zip(idx, timed):
+            words[i] = [(w["text"], w["start_time"], w["end_time"]) for w in t]
+
+    segs = []
+    for i, ((s0, c), r) in enumerate(zip(chunks, results)):
+        text = LOOP.sub(lambda m: m.group(1) * 3, r["transcription"]).strip()
+        text = re.sub(f"(?<=[{CJK}]) +| +(?=[{CJK}])", "", text)  # "的 GPU 相关" -> "的GPU相关"
+        if not text:
+            continue
+        off, dur = s0 / sr, len(c) / sr
+        ws = [(w, off + s, off + e) for w, s, e in words.get(i, [])]
+        for s, e, piece in cues(text, timed_chars(text, ws), off, off + dur):
+            segs.append((s, e, cjk_punct(piece)))
+    return segs
+
+
+# --- Cohere Transcribe 2 -------------------------------------------------------
+
+def cohere(wav, lang=None, verbatim=False, context=None, bs=16):
     """-> [(start_s, end_s, text)]. Chunks of <=30 s split at quiet points, batched,
     word timestamps from the model's own 10 ms head (~300x RT)."""
     import warnings
@@ -303,22 +403,32 @@ def ts(sec, srt=False):
     return f"{h:02}:{m:02}:{s:02},{ms:03}" if srt else f"{h:02}:{m:02}:{s:02}"
 
 
+ENGINES = {"firered": firered, "qwen": qwen, "cohere": cohere}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("input")
-    ap.add_argument("-m", "--model", choices=["firered", "cohere"], default="firered")
-    ap.add_argument("--lang", choices=COHERE_LANGS)
+    ap.add_argument("-m", "--model", choices=list(ENGINES), default="qwen")
+    ap.add_argument("--lang")
     ap.add_argument("--verbatim", action="store_true")
+    ap.add_argument("--context")
     ap.add_argument("-o", "--out")
     a = ap.parse_args()
-    if a.model == "firered" and (a.lang or a.verbatim):
-        ap.error("--lang and --verbatim are for -m cohere")
+    if a.lang and a.model == "firered":
+        ap.error("--lang is for -m qwen or -m cohere")
+    if a.lang and a.model == "cohere" and a.lang not in COHERE_LANGS:
+        ap.error(f"-m cohere --lang: one of {' '.join(COHERE_LANGS)}")
+    if a.verbatim and a.model != "cohere":
+        ap.error("--verbatim is for -m cohere")
+    if a.context and a.model != "qwen":
+        ap.error("--context is for -m qwen")
 
     with tempfile.TemporaryDirectory() as tmp:
         src, stem = fetch(a.input, tmp)
         wav = to_wav(src, tmp)
         t0 = time.time()
-        segs = (firered if a.model == "firered" else cohere)(wav, lang=a.lang, verbatim=a.verbatim)
+        segs = ENGINES[a.model](wav, lang=a.lang, verbatim=a.verbatim, context=a.context)
         el = time.time() - t0
     if not segs:
         sys.exit("stt: no speech recognized (see errors above)")
