@@ -270,6 +270,13 @@ def split_quiet(audio, sr=16000, max_s=30.0, search_s=5.0, win_s=0.1):
     return out
 
 
+def parrots(text, context):
+    """Whether the text repeats the context, all of it or a phrase, which the model does over music and silence."""
+    from difflib import SequenceMatcher
+    m = SequenceMatcher(None, text, context, autojunk=False).find_longest_match()
+    return m.size >= 20 or 2 * m.size >= len(text) > 0
+
+
 def join_stops(texts):
     """The model ends every chunk with a full stop, though speakers also pause mid-sentence. Where a
     chunk ends in one, let the punctuation model decide, from the words on both sides."""
@@ -322,7 +329,7 @@ def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
     chunks = split_quiet(audio, sr)
 
     @torch.inference_mode()
-    def transcribe(batch, **gen):
+    def transcribe(batch, context=context, **gen):
         inp = proc.apply_transcription_request(
             batch, language=[lang] * len(batch) if lang else None,
             prompt=[context] * len(batch) if context else None).to(asr.device, asr.dtype)
@@ -337,6 +344,11 @@ def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
             retry = transcribe([chunks[i][1]], repetition_penalty=1.2)[0]
             if not LOOP.search(retry["transcription"]):
                 results[i] = retry
+
+    if context:
+        for i, r in enumerate(results):
+            if parrots(r["transcription"], context):
+                results[i] = transcribe([chunks[i][1]], context=None)[0]
 
     for r, t in zip(results, join_stops([r["transcription"].strip() for r in results])):
         r["transcription"] = t
