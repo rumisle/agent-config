@@ -270,6 +270,40 @@ def split_quiet(audio, sr=16000, max_s=30.0, search_s=5.0, win_s=0.1):
     return out
 
 
+def join_stops(texts):
+    """The model ends every chunk with a full stop, though speakers also pause mid-sentence. Where a
+    chunk ends in one, let the punctuation model decide, from the words on both sides."""
+    from fireredasr2s.fireredpunc.punc import FireRedPunc, FireRedPuncConfig
+    MARKS = "，。？！、,.?!；：《》“”"
+
+    def words(t):
+        return "".join(c for c in t if c not in MARKS)
+
+    at = [i for i in range(len(texts) - 1) if texts[i].endswith("。") and HAN.search(texts[i][-6:])
+          and HAN.search(texts[i + 1][:12])]
+    if not at:
+        return texts
+    punc = FireRedPunc.from_pretrained(model("punc"), FireRedPuncConfig())
+    left = [words(texts[i])[-60:] for i in at]
+    right = [words(texts[i + 1])[:40] for i in at]
+    texts = list(texts)
+    for k in range(0, len(at), 64):
+        for i, a, b, r in zip(at[k:], left[k:k + 64], right[k:],
+                              punc.process([a + b for a, b in zip(left[k:k + 64], right[k:])])):
+            seen, mark = 0, ""
+            for c in r["punc_text"].replace(" ", ""):
+                if c in MARKS:
+                    if seen == len(a.replace(" ", "")):
+                        mark = c
+                        break
+                else:
+                    seen += 1
+                    if seen > len(a.replace(" ", "")):
+                        break
+            texts[i] = texts[i][:-1] + mark
+    return texts
+
+
 def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
     """-> [(start_s, end_s, text, chars)]. Qwen3-ASR 1.7B on <=30 s chunks cut at quiet
     points, batched, then Qwen3-ForcedAligner for character/word times (~150x RT)."""
@@ -303,6 +337,9 @@ def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
             retry = transcribe([chunks[i][1]], repetition_penalty=1.2)[0]
             if not LOOP.search(retry["transcription"]):
                 results[i] = retry
+
+    for r, t in zip(results, join_stops([r["transcription"].strip() for r in results])):
+        r["transcription"] = t
 
     del asr                                  # free it before the aligner loads: ~2 GB less at peak
     torch.cuda.empty_cache()
