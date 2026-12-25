@@ -29,7 +29,7 @@
 # ///
 """Speech to text, local GPU. Stateless: models live in the Hugging Face cache.
 
-  stt.py INPUT [-m qwen|cohere|firered] [--lang CODE] [--context TEXT] [--verbatim] [-o PREFIX]
+  stt.py INPUT [-m qwen|cohere|firered] [--lang CODE] [--context TEXT] [--verbatim] [--json] [-o PREFIX]
 
 INPUT       audio/video file, or any URL yt-dlp understands (podcast page,
             direct mp3, YouTube, Bilibili...).
@@ -40,6 +40,7 @@ INPUT       audio/video file, or any URL yt-dlp understands (podcast page,
 --lang      qwen or cohere: a language code (zh, en, yue, ja...). Detected by default
 --context   qwen only: names and terms to expect, as free text
 --verbatim  cohere only: keep fillers and repetitions (default: clean)
+--json      also write PREFIX.json: every segment with the start of each of its characters
 -o          output prefix (default: input name in cwd)
 
 Writes PREFIX.txt ("[hh:mm:ss] line" per segment) and PREFIX.srt.
@@ -58,6 +59,7 @@ if os.environ.pop("LD_LIBRARY_PATH", None) is not None:
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 import argparse
+import json
 import re
 import subprocess
 import tempfile
@@ -108,7 +110,7 @@ def to_wav(path, tmp):
 
 
 def firered(wav, lang=None, verbatim=False, context=None):
-    """-> [(start_s, end_s, text)]. bf16 ASR + length-bucketed batches (~100x RT)."""
+    """-> [(start_s, end_s, text, None)]. bf16 ASR + length-bucketed batches (~100x RT)."""
     import logging
     logging.disable(logging.INFO)
     import transformers
@@ -139,7 +141,7 @@ def firered(wav, lang=None, verbatim=False, context=None):
 
     s.asr.transcribe = bucketed
     r = s.process(wav)
-    return [(x["start_ms"] / 1000, x["end_ms"] / 1000, x["text"]) for x in r["sentences"]]
+    return [(x["start_ms"] / 1000, x["end_ms"] / 1000, x["text"], None) for x in r["sentences"]]
 
 
 # --- shared by Qwen and Cohere: punctuation, timing, cues ----------------------
@@ -204,7 +206,8 @@ def timed_chars(text, words):
 def cues(text, times, start, end):
     """Split one chunk into subtitle cues: at sentence ends, at commas once a cue is
     long, and at pauses. A cue that runs too long breaks at its last comma, or (in Chinese
-    text without punctuation, which the model sometimes writes) at its longest pause."""
+    text without punctuation, which the model sometimes writes) at its longest pause.
+    -> [(start_s, end_s, text, start of each character)]"""
     cjk = bool(HAN.search(text))
     lo, mid, hi = (8, 24, 36) if cjk else (20, 55, 84)
 
@@ -232,11 +235,14 @@ def cues(text, times, start, end):
                 ok = [k for k in window if can_break(k)]
                 cut = max(ok, key=gap) if ok else None
         if cut is not None:
-            piece = text[a:cut + 1].strip()
+            while a <= cut and text[a].isspace():
+                a += 1
+            piece = text[a:cut + 1].rstrip()
             if piece:
                 s = times[a][0] if times[a][0] is not None else start
                 e = times[cut][1] if times[cut][1] is not None else end
-                out.append((s, max(e, s), piece))
+                chars = [s if t is None else t for t, _ in times[a:a + len(piece)]]
+                out.append((s, max(e, s), piece, chars))
             a = i = cut + 1
         else:
             i += 1
@@ -265,7 +271,7 @@ def split_quiet(audio, sr=16000, max_s=30.0, search_s=5.0, win_s=0.1):
 
 
 def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
-    """-> [(start_s, end_s, text)]. Qwen3-ASR 1.7B on <=30 s chunks cut at quiet
+    """-> [(start_s, end_s, text, chars)]. Qwen3-ASR 1.7B on <=30 s chunks cut at quiet
     points, batched, then Qwen3-ForcedAligner for character/word times (~150x RT)."""
     import warnings
     warnings.filterwarnings("ignore")
@@ -332,15 +338,15 @@ def qwen(wav, lang=None, verbatim=False, context=None, bs=16):
             continue
         off, dur = s0 / sr, len(c) / sr
         ws = [(w, off + s, off + e) for w, s, e in words.get(i, [])]
-        for s, e, piece in cues(text, timed_chars(text, ws), off, off + dur):
-            segs.append((s, e, cjk_punct(piece)))
+        text = cjk_punct(text)
+        segs += cues(text, timed_chars(text, ws), off, off + dur)
     return segs
 
 
 # --- Cohere Transcribe 2 -------------------------------------------------------
 
 def cohere(wav, lang=None, verbatim=False, context=None, bs=16):
-    """-> [(start_s, end_s, text)]. Chunks of <=30 s split at quiet points, batched,
+    """-> [(start_s, end_s, text, chars)]. Chunks of <=30 s split at quiet points, batched,
     word timestamps from the model's own 10 ms head (~300x RT)."""
     import warnings
     warnings.filterwarnings("ignore")
@@ -390,8 +396,8 @@ def cohere(wav, lang=None, verbatim=False, context=None, bs=16):
             continue
         off, dur = s0 / sr, len(c) / sr
         words = [(w, off + s, off + e) for w, s, e in words]
-        for s, e, piece in cues(text, timed_chars(text, words), off, off + dur):
-            segs.append((s, e, cjk_punct(piece)))
+        text = cjk_punct(text)
+        segs += cues(text, timed_chars(text, words), off, off + dur)
     return segs
 
 
@@ -413,6 +419,7 @@ def main():
     ap.add_argument("--lang")
     ap.add_argument("--verbatim", action="store_true")
     ap.add_argument("--context")
+    ap.add_argument("--json", action="store_true")
     ap.add_argument("-o", "--out")
     a = ap.parse_args()
     if a.lang and a.model == "firered":
@@ -435,10 +442,17 @@ def main():
 
     prefix = Path(a.out or stem)
     prefix.with_suffix(".txt").write_text(
-        "".join(f"[{ts(s)}] {t}\n" for s, _, t in segs))
+        "".join(f"[{ts(s)}] {t}\n" for s, _, t, _ in segs))
     prefix.with_suffix(".srt").write_text(
         "".join(f"{i}\n{ts(s, 1)} --> {ts(e, 1)}\n{t}\n\n"
-                for i, (s, e, t) in enumerate(segs, 1)))
+                for i, (s, e, t, _) in enumerate(segs, 1)))
+    if a.json:
+        prefix.with_suffix(".json").write_text(json.dumps({
+            "model": dict(zip(("repo", "revision"), MODELS["aed" if a.model == "firered" else a.model])),
+            "lang": a.lang, "context": a.context,
+            "segments": [{"start": round(s, 3), "end": round(e, 3), "text": t,
+                          "chars": c and [round(x, 3) for x in c]} for s, e, t, c in segs],
+        }, ensure_ascii=False))
     dur = segs[-1][1] if segs else 0
     print(f"{prefix}.txt  {prefix}.srt  ({len(segs)} segs, {dur / 60:.0f} min audio "
           f"in {el:.0f}s)", file=sys.stderr)

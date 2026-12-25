@@ -6,7 +6,7 @@ description: Transcribe audio or video to timestamped text and SRT on the local 
 # Speech to text
 
 ```bash
-{baseDir}/stt.py INPUT [-m qwen|cohere|firered] [--lang CODE] [--context TEXT] [--verbatim] [-o PREFIX]
+{baseDir}/stt.py INPUT [-m qwen|cohere|firered] [--lang CODE] [--context TEXT] [--verbatim] [--json] [-o PREFIX]
 ```
 
 - `INPUT`: a local file (any format ffmpeg reads) or a URL that yt-dlp understands.
@@ -23,6 +23,7 @@ description: Transcribe audio or video to timestamped text and SRT on the local 
   ("Guests: 李峰, 杨斌. Terms: LPU, HBM"). It biases the spelling of those words.
 - `--verbatim`: cohere only. Keeps fillers (um, uh, 呃) and repeated words, which the default
   leaves out.
+- `--json`: also write `PREFIX.json`, with the start time of every character of every segment.
 - Writes `PREFIX.txt` (one `[hh:mm:ss] text` line per segment) and `PREFIX.srt`.
   PREFIX defaults to the input's name, or the URL's title, in the cwd.
 
